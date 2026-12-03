@@ -5535,6 +5535,29 @@ start_server {tags {"bitmap" "bitmap-roaring"}} {
         r del bitmap:huge
     }
 
+    test {BITEXPORT chunks merge at their original offsets in either portable format} {
+        set bits {0 7 8 65535 65536 70000}
+        r set bitmap:export-string {}
+        set previous [config_get_set bitmap-default-roaring no]
+        foreach bit $bits {r setbit bitmap:export-string $bit 1}
+        r config set bitmap-default-roaring $previous
+        seed_roaring_bitmap bitmap:export-native $bits
+
+        foreach src {bitmap:export-string bitmap:export-native} {
+            foreach options {{} {FORMAT ROARING32}} {
+                r del bitmap:imported
+                set tail [r bitexport $src RANGE 65536 70000 {*}$options]
+                r bitimport bitmap:imported $tail {*}$options
+                assert_equal {65536 70000} [r bitrangeintarray bitmap:imported 0 -1]
+
+                # The second chunk overlaps the first, and a client can retry either one.
+                r bitimport bitmap:imported [r bitexport $src RANGE 0 65536 {*}$options] {*}$options
+                r bitimport bitmap:imported $tail {*}$options
+                assert_equal $bits [r bitrangeintarray bitmap:imported 0 -1]
+            }
+        }
+    }
+
     test {BITRANGEINTARRAY enumerates restored bitmaps} {
         # A few bits in one container, unsorted bits spread over several
         # containers, and an empty bitmap.
