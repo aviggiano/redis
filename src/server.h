@@ -4816,6 +4816,7 @@ void unlinkCommand(client *c);
 void existsCommand(client *c);
 void bitconvertCommand(client *c);
 void blessCommand(client *c);
+void bitimportCommand(client *c);
 void setbitCommand(client *c);
 void getbitCommand(client *c);
 void bitfieldCommand(client *c);

@@ -1006,6 +1006,82 @@ void bitconvertCommand(client *c) {
     addReply(c, shared.ok);
 }
 
+/* BITIMPORT key payload [FORMAT ROARING64|ROARING32] */
+void bitimportCommand(client *c) {
+    int roaring32 = 0;
+    if (c->argc != 3 &&
+        (c->argc != 5 || sdslen(c->argv[3]->ptr) != 6 ||
+         strcasecmp(c->argv[3]->ptr, "FORMAT") ||
+         parseRoaringFormat(c->argv[4], &roaring32) != C_OK))
+    {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+
+    /* A replica or AOF replay may have a lower local bulk-length limit than
+     * the writer. Enforce the internal representability bound on every path. */
+    uint64_t limit = server.proto_max_bulk_len;
+    if (mustObeyClient(c) || (server.current_client && mustObeyClient(server.current_client)))
+        limit = BITROAR_MAX_BYTES;
+    sds payload = c->argv[2]->ptr;
+    robj *chunk = bitroarCreateFromImport(payload, sdslen(payload), limit, roaring32);
+    if (!chunk) {
+        addReplyError(c, "invalid Roaring portable payload or bit offset out of range");
+        return;
+    }
+
+    robj *key = c->argv[1];
+    dictEntryLink link = NULL;
+    kvobj *o = lookupKeyWriteWithLink(c->db, key, &link);
+    int converted = o && o->type == OBJ_STRING && bitroarDefaultEnabled(c);
+    if (converted) {
+        if (bitroarStringTooLarge(o)) {
+            decrRefCount(chunk);
+            addReplyError(c, "bitmap length exceeds Roaring bitmap limit");
+            return;
+        }
+        bitroarPropagateConvert(c, key);
+        bitroarConvertKey(c, key, o, link);
+        /* A conversion callback can delete or replace the key. Its writes
+         * precede BITIMPORT on replay, so use the same resulting type here. */
+        o = lookupKeyWriteWithFlags(c->db, key, LOOKUP_NOTOUCH);
+        link = NULL;
+        preventCommandPropagation(c);
+    }
+    if (o && checkType(c, o, OBJ_BITMAP)) {
+        if (converted) server.dirty++;
+        decrRefCount(chunk);
+        return;
+    }
+
+    if (!o) {
+        bitroarPropagateCurrentCommand(c);
+        dbAddByLink(c->db, key, &chunk, &link);
+        keyModified(c, c->db, key, NULL, 1);
+    } else {
+        uint64_t oldlen = bitroarLen(o);
+        size_t oldsize = server.memory_tracking_enabled ? kvobjAllocSize(o) : 0;
+        int changed = bitroarMergeImport(o, chunk);
+        decrRefCount(chunk);
+        /* A converting write replays the original command even when every
+         * bit was already present, just as a converting SETBIT does. */
+        if (changed || converted) bitroarPropagateCurrentCommand(c);
+        if (!changed) {
+            if (converted) server.dirty++;
+            addReply(c, shared.ok);
+            return;
+        }
+        if (bitroarLen(o) != oldlen)
+            updateKeysizesHist(c->db, OBJ_BITMAP, oldlen, bitroarLen(o));
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(key->ptr), o, oldsize, kvobjAllocSize(o));
+        keyModified(c, c->db, key, o, 1);
+    }
+    notifyKeyspaceEvent(NOTIFY_BITMAP, "bitimport", key, c->db->id);
+    server.dirty++;
+    addReply(c, shared.ok);
+}
+
 /* SETBIT and BITFIELD share the decision and bookkeeping for the representation
  * a bitmap write should target. Returns C_ERR after replying to the client when
  * the Roaring representation cannot hold the write; the keyspace is left
