@@ -1,37 +1,262 @@
-name: Scattered insert stress test
+name: Roaring directory benchmark
 on:
   push:
     branches: [bench/roaring32-promotion]
 permissions:
   contents: read
-  actions: read
 jobs:
-  experiment:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: utils/roaring-inserts
+          ref: 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+          path: upstream
       - uses: actions/checkout@v6
         with:
-          path: experiment
           ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
+          path: pr
+      - uses: actions/checkout@v6
+        with:
+          ref: 08493710f2862a2f69dcb180c87659221259e691
+          path: candidate
+      - name: Build upstream, PR and candidate with identical flags
+        run: |
+          mkdir binaries
+          for variant in upstream pr candidate; do
+            git -C "$variant" rev-parse HEAD
+            make -C "$variant" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+            cp "$variant"/src/redis-server binaries/"$variant"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: redis-binaries
+          path: binaries
+          retention-days: 2
+  measure:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [synthetic, mixed, census-income, census-income_srt, census1881, census1881_srt, uscensus2000, weather_sept_85, weather_sept_85_srt, wikileaks-noquotes, wikileaks-noquotes_srt]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: utils/roaring-inserts
+      - uses: actions/checkout@v6
+        if: matrix.dataset != 'synthetic' && matrix.dataset != 'mixed'
+        with:
+          repository: RoaringBitmap/CRoaring
+          ref: 1ef0d7f47da0191692b35eb3fa9fdb08e0d621a6
+          sparse-checkout: benchmarks/realdata/${{ matrix.dataset }}
+          path: croaring
       - uses: actions/download-artifact@v6
         with:
           name: redis-binaries
           path: binaries
-          github-token: ${{ github.token }}
-          run-id: 52785383038
-      - name: Build batched variant
+      - name: Measure and verify all keys
+        env:
+          DATASET: ${{ matrix.dataset }}
         run: |
-          git -C experiment apply ../utils/roaring-inserts/lookup.patch
-          make -C experiment -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
-          mv binaries/candidate binaries/single
-          cp experiment/src/redis-server binaries/batch
           chmod +x binaries/*
-      - name: Include deferred work and interleaved reads
-        run: |
           python3 -m pip install redis==7.4.1
+          lscpu | head -18
+          if [[ "$DATASET" != synthetic && "$DATASET" != mixed ]]; then DATASET="croaring/benchmarks/realdata/$DATASET"; fi
           set -o pipefail
-          python3 -u utils/roaring-inserts/bench.py | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$DATASET" == mixed ]]; then
+            python3 -u utils/roaring-inserts/mixed.py | tee results.txt
+          else
+            python3 -u utils/roaring-inserts/bench.py binaries "$DATASET" | tee results.txt
+          fi
+          grep -E '^MEDIAN|^INPUT' results.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Check DUMP and RESTORE in both directions
+        if: matrix.dataset == 'synthetic'
+        run: |
+          python3 - <<'PYCODE'
+          import runpy
+          from pathlib import Path
+          bench = runpy.run_path("utils/roaring-inserts/synthetic.py")
+          high = 1 << 32
+          cases = [
+              ('scattered', bench['offsets'](20000,14650), high - 1),
+              ('empty', [], 0),
+              ('trailing zeros', [1, 65432], high - 1),
+              ('zero extension', [1, 65432], high),
+              ('high bit', [0, 65535, 65536, high - 1, high], high + 8),
+              ('mixed containers', [0, high - 1] + list(range(65536, 65536+8192)) + list(range(131072, 150000, 2)), high - 2),
+          ]
+          with bench['server'](Path('binaries/upstream')) as a, bench['server'](Path('binaries/candidate')) as b:
+              for db in (a, b):
+                  db.config_set("proto-max-bulk-len", 1 << 30)
+              for direction, src, dst in (("upstream to PR", a, b), ("PR to upstream", b, a)):
+                  for name, bits, zero in cases:
+                      src.delete("in")
+                      bench['set_bits'](src, "in", bits)
+                      src.setbit("in", zero, 0)
+                      dst.restore('out', 0, src.dump('in'), replace=True)
+                      bench['check'](dst, 'out', bits)
+                      assert dst.bitop('OR', 'copy', 'out') == max(bits + [zero]) // 8 + 1
+                      before = dst.setbit('out', high, 1)
+                      assert before == int(high in bits)
+                      bench['check'](dst, 'out', set(bits) | {high})
+                      print(direction, name, "OK")
+          PYCODE
+  linux32:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 08493710f2862a2f69dcb180c87659221259e691
+      - name: Check Roaring on 32-bit Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 tclx libc6-dev-i386 gcc-multilib
+          make -j"$(nproc)" 32bit REDIS_CFLAGS='-Werror -DREDIS_TEST'
+          ./runtest --verbose --clients 1 --single unit/bitroar --dump-logs
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 08493710f2862a2f69dcb180c87659221259e691
+      - name: Build with forced defrag and ASan
+        run: |
+          sudo apt-get install -y tcl8.6 tclx
+          make -j"$(nproc)" SANITIZER=address DEBUG_DEFRAG=force REDIS_CFLAGS='-Werror'
+      - name: Verify bitmap commands and forced relocation
+        run: |
+          ./runtest --debug-defrag --verbose --clients 1 --single unit/memefficiency --tags bitmap-roaring --dump-logs
+          ./runtest --debug-defrag --verbose --clients 1 --single unit/bitroar --dump-logs
+  macos-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 08493710f2862a2f69dcb180c87659221259e691
+      - name: Check macOS x86_64 build with TLS
+        run: |
+          uname -a
+          git rev-parse HEAD
+          make -j3 REDIS_CFLAGS='-Werror' BUILD_TLS=yes
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: harness
+          sparse-checkout: utils/roaring-inserts
+      - uses: actions/checkout@v6
+        with:
+          ref: 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+          path: upstream
+      - uses: actions/checkout@v6
+        with:
+          ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
+          path: pr
+      - uses: actions/checkout@v6
+        with:
+          ref: 08493710f2862a2f69dcb180c87659221259e691
+          path: candidate
+      - name: Build upstream, PR and candidate with identical flags
+        run: |
+          mkdir binaries
+          for variant in upstream pr candidate; do
+            git -C "$variant" rev-parse HEAD
+            make -C "$variant" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+            cp "$variant"/src/redis-server binaries/"$variant"
+          done
+      - uses: actions/checkout@v6
+        with:
+          repository: RoaringBitmap/CRoaring
+          ref: 1ef0d7f47da0191692b35eb3fa9fdb08e0d621a6
+          sparse-checkout: benchmarks/realdata
+          path: croaring
+      - name: Run focused suite
+        run: |
+          sudo apt-get install -y tcl8.6 tclx
+          python3 -m pip install redis==7.4.1
+          make -C candidate -j"$(nproc)" REDIS_CFLAGS='-Werror'
+          cd candidate
+          ./runtest --verbose --clients 1 --single unit/bitroar --dump-logs
+      - name: Measure synthetic shapes and census on ARM64
+        run: |
+          set -o pipefail
+          python3 -u harness/utils/roaring-inserts/bench.py binaries synthetic croaring/benchmarks/realdata/{uscensus2000,census1881} | tee results.txt
+          grep -E '^MEDIAN|^INPUT' results.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare BITOP with Python sets
+        run: |
+          python3 - <<'PYCODE'
+          import collections, functools, operator, random, runpy
+          from pathlib import Path
+          bench = runpy.run_path("harness/utils/roaring-inserts/synthetic.py")
+          high = 1 << 32
+          rng = random.Random(164)
+          with bench['server'](Path('candidate/src/redis-server')) as db:
+              db.config_set("proto-max-bulk-len", 1 << 30)
+              sets, lengths = {"missing":set()}, {"missing":0}
+              def native(key, bits, last):
+                  sets[key] = set(bits)
+                  lengths[key] = last // 8 + 1
+                  assert max(sets[key], default=0) <= last
+                  bench["set_bits"](db, key, sorted(sets[key]))
+                  db.setbit(key, last, int(last in sets[key]))
+              def raw(key, data):
+                  sets[key] = {i * 8 + b for i, v in enumerate(data) for b in range(8) if v & (128 >> b)}
+                  lengths[key] = len(data)
+                  db.set(key, data)
+              native('zero', [], high - 1)
+              native('widezero', [], high + 7)
+              native('compact', [0, 3, 65535, 65536, high-1], high-1)
+              native('dense', range(1, 12000, 2), 32768)
+              native('runs', range(64500, 66800), 71000)
+              db.restore('runs', 0, db.dump('runs'), replace=True)
+              native('wide', [0, 1, 3, 65535, high-1, high, high+2, high+65536], high+65549)
+              native('wide2', [11, high-1, high+3, high+12, high+65536], high+65539)
+              native('spread', rng.sample(range(high), 512), high-1)
+              raw("str", bytes([129,0,2,4,0,1]))
+              raw("str2", bytes([85])*1024 + bytes(7168) + bytes([255]))
+              originals = {k:db.dump(k) for k in sets}
+              total = 0
+              for trial in range(128):
+                  keys = [rng.choice(['wide','wide2','widezero']), rng.choice(['compact','dense','runs','spread','zero'])]
+                  keys += rng.choices(list(sets), k=trial%7)
+                  rng.shuffle(keys)
+                  chosen = [sets[k] for k in keys]
+                  first = chosen[0]
+                  tail = set.union(*chosen[1:])
+                  counts = collections.Counter(i for bits in chosen for i in bits)
+                  length = max(lengths[k] for k in keys)
+                  expected = {
+                      "AND": set.intersection(*chosen), "OR": first | tail,
+                      "XOR": functools.reduce(operator.xor, chosen),
+                      "ONE": {i for i,n in counts.items() if n == 1},
+                      "DIFF": first - tail, "DIFF1": tail - first, "ANDOR": first & tail,
+                  }
+                  for op, result in expected.items():
+                      assert db.execute_command('BITOP', op, 'dest', *keys) == length, (trial, keys, op)
+                      bench['check'](db, 'dest', result)
+                      last = length*8 - 1
+                      assert db.execute_command("BITPOS","dest",0,-1,-1,"BIT") == (-1 if last in result else last)
+                      total += 1
+              assert all(db.dump(k) == payload for k, payload in originals.items())
+              print(total, "mixed-width results, lengths and immutable inputs verified", flush=True)
+              db.bitop('NOT','full','zero')
+              assert db.bitcount('full') == high
+              for op, keys, count in [
+                  ('XOR', ['full','full','full','full'], 0),
+                  ('OR', ['compact','full','full'], high),
+                  ('AND',['full','compact'],len(sets['compact'])),
+                  ('DIFF',['full','compact'],high-len(sets['compact'])),
+                  ('XOR', ['full','wide','full'],len(sets['wide'])),
+              ]:
+                  db.execute_command('BITOP', op, 'dest', *keys)
+                  assert db.bitcount('dest') == count, (op, keys, count, db.bitcount('dest'))
+              print("Full directory checks passed")
+          PYCODE
