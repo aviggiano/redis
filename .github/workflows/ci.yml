@@ -19,7 +19,7 @@ jobs:
           path: pr
       - uses: actions/checkout@v6
         with:
-          ref: 08493710f2862a2f69dcb180c87659221259e691
+          ref: 5fe9adbcd227587a69dec28c92eecef5d6817f47
           path: candidate
       - name: Build upstream, PR and candidate with identical flags
         run: |
@@ -104,13 +104,50 @@ jobs:
                       bench['check'](dst, 'out', set(bits) | {high})
                       print(direction, name, "OK")
           PYCODE
+      - name: Compare randomized inserts, clear and refill across all 65536 high keys
+        if: matrix.dataset == 'synthetic'
+        run: |
+          python3 - <<'PYCODE'
+          import random, runpy
+          from pathlib import Path
+          bench = runpy.run_path("utils/roaring-inserts/synthetic.py")
+          rng = random.Random(16637)
+          bits = [(h << 16) | rng.randrange(65536) for h in range(65536)]
+          bits[-1] = (1 << 32) - 1
+          rng.shuffle(bits)
+          with bench['server'](Path('binaries/candidate')) as db:
+              db.setbit('key', 0, 0)
+              db.memory_usage('key')
+              bench['set_bits'](db, 'key', bits)
+              with db.pipeline(transaction=False) as pipe:
+                  for bit in bits:
+                      pipe.getbit('key', bit)
+                  assert pipe.execute() == [1] * len(bits)
+              allocations = db.memory_usage('key')
+              bench['check'](db, 'key', bits)
+              print("Full directory verified", allocations)
+              subset = bits[:6000]
+              with db.pipeline(transaction=False) as pipe:
+                  for bit in subset:
+                      pipe.setbit('key', bit, 0)
+                  assert pipe.execute() == [1] * len(subset)
+              bench['check'](db, 'key', bits[6000:])
+              rng.shuffle(subset)
+              bench['set_bits'](db, 'key', subset)
+              # Remove directly from a potentially unmerged directory.
+              assert db.setbit('key', subset[-1], 0) == 1
+              assert db.setbit('key', subset[-1], 1) == 0
+              bench['check'](db, 'key', bits)
+              assert db.memory_usage('key') == allocations
+              print("Cached size, removals and scattered refill verified")
+          PYCODE
   linux32:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 08493710f2862a2f69dcb180c87659221259e691
+          ref: 5fe9adbcd227587a69dec28c92eecef5d6817f47
       - name: Check Roaring on 32-bit Linux
         run: |
           sudo apt-get update
@@ -123,7 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 08493710f2862a2f69dcb180c87659221259e691
+          ref: 5fe9adbcd227587a69dec28c92eecef5d6817f47
       - name: Build with forced defrag and ASan
         run: |
           sudo apt-get install -y tcl8.6 tclx
@@ -138,7 +175,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 08493710f2862a2f69dcb180c87659221259e691
+          ref: 5fe9adbcd227587a69dec28c92eecef5d6817f47
       - name: Check macOS x86_64 build with TLS
         run: |
           uname -a
@@ -162,7 +199,7 @@ jobs:
           path: pr
       - uses: actions/checkout@v6
         with:
-          ref: 08493710f2862a2f69dcb180c87659221259e691
+          ref: 5fe9adbcd227587a69dec28c92eecef5d6817f47
           path: candidate
       - name: Build upstream, PR and candidate with identical flags
         run: |
