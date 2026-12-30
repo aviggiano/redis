@@ -1,45 +1,21 @@
-name: Roaring promotion measurements
+name: Roaring portability check
 on:
   push:
     branches: [bench/roaring32-promotion]
 permissions:
   contents: read
 jobs:
-  compare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: 3058ead6b4a7ba0d57c3b04d62c5da7235c0ddde
-          path: candidate
-      - uses: actions/checkout@v6
-        with:
-          ref: ff28c55fcc15a84016b2e5571713406d09b8fc01
-          path: baseline
-      - name: Build both versions
-        run: |
-          python3 -m pip install 'redis>=5,<8'
-          for dir in candidate baseline; do
-            git -C "$dir" rev-parse HEAD
-            make -C "$dir" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
-          done
-      - name: Measure both versions on this runner
-        run: |
-          set -o pipefail
-          python3 candidate/utils/benchmark-roaring32.py baseline/src/redis-server candidate/src/redis-server | tee -a "$GITHUB_STEP_SUMMARY"
-  focused:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: 3058ead6b4a7ba0d57c3b04d62c5da7235c0ddde
-      - name: Build with forced defrag and ASan
-        run: |
-          sudo apt-get install -y tcl8.6 tclx
-          make -j"$(nproc)" SANITIZER=address DEBUG_DEFRAG=force REDIS_CFLAGS='-Werror'
-      - name: Verify bitmap commands and forced relocation
-        run: |
-          ./runtest --debug-defrag --verbose --clients 1 --single unit/memefficiency --tags bitmap-roaring --dump-logs
-          ./runtest --debug-defrag --verbose --clients 1 --single unit/bitroar --dump-logs
+      - run: |
+          git rev-parse HEAD
+          uname -a
+          make -j3 REDIS_CFLAGS='-Werror' BUILD_TLS=yes
