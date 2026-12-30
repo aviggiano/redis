@@ -1,52 +1,36 @@
-name: ARM64 Roaring SETBIT test and comparison
+name: Scattered insert stress test
 on:
   push:
     branches: [bench/roaring32-promotion]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 32
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v6
         with:
-          path: harness
           sparse-checkout: utils/roaring-inserts
       - uses: actions/checkout@v6
         with:
-          ref: 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
-          path: upstream
-      - uses: actions/checkout@v6
-        with:
+          path: experiment
           ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
-          path: pr
-      - name: Build upstream, PR and candidate with identical flags
-        run: |
-          mkdir binaries
-          for variant in upstream pr; do
-            git -C "$variant" rev-parse HEAD
-            make -C "$variant" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
-            cp "$variant"/src/redis-server binaries/"$variant"
-          done
-          git -C pr apply ../harness/utils/roaring-inserts/lookup.patch
-          make -C pr -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
-          cp pr/src/redis-server binaries/candidate
-      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
         with:
-          repository: RoaringBitmap/CRoaring
-          ref: 1ef0d7f47da0191692b35eb3fa9fdb08e0d621a6
-          sparse-checkout: benchmarks/realdata
-          path: croaring
-      - name: Run focused suite
+          name: redis-binaries
+          path: binaries
+          github-token: ${{ github.token }}
+          run-id: 52785383038
+      - name: Build batched variant
         run: |
-          sudo apt-get install -y tcl8.6 tclx
+          git -C experiment apply ../utils/roaring-inserts/lookup.patch
+          make -C experiment -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+          mv binaries/candidate binaries/single
+          cp experiment/src/redis-server binaries/batch
+          chmod +x binaries/*
+      - name: Include deferred work and interleaved reads
+        run: |
           python3 -m pip install redis==7.4.1
-          make -C pr -j"$(nproc)" REDIS_CFLAGS='-Werror'
-          cd pr
-          ./runtest --verbose --clients 1 --single unit/bitroar --dump-logs
-      - name: Measure synthetic shapes and census on ARM64
-        run: |
-          set -o pipefail
-          python3 -u harness/utils/roaring-inserts/bench.py binaries synthetic croaring/benchmarks/realdata/{uscensus2000,census1881} | tee results.txt
-          grep -E '^MEDIAN|^INPUT' results.txt >> "$GITHUB_STEP_SUMMARY"
+          python3 -u utils/roaring-inserts/bench.py | tee -a "$GITHUB_STEP_SUMMARY"
