@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 2f051d6a67e62a8f7a11bd08a2972d3e8a1d3afd
+          ref: 3058ead6b4a7ba0d57c3b04d62c5da7235c0ddde
           path: candidate
       - uses: actions/checkout@v6
         with:
@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 2f051d6a67e62a8f7a11bd08a2972d3e8a1d3afd
+          ref: 3058ead6b4a7ba0d57c3b04d62c5da7235c0ddde
       - name: Build with forced defrag and ASan
         run: |
           sudo apt-get install -y tcl8.6 tclx
