@@ -91,7 +91,7 @@ index 5560e2a6e..4c687124b 100644
      test {WATCH aborts the transaction when bitmap-default-roaring converts the key} {
 --- a/src/bitroar.c
 +++ b/src/bitroar.c
-@@ -77,17 +77,63 @@
+@@ -77,17 +77,67 @@
      uint64_t byte_len;
      size_t alloc_size;          /* Total memory, or BITROAR_ALLOC_SIZE_UNKNOWN. */
      roaring_bitmap_t *r32;
@@ -125,15 +125,19 @@ index 5560e2a6e..4c687124b 100644
 +    memcpy(containers, ra->containers + i, n * sizeof(*containers));
 +    memcpy(keys, ra->keys + i, n * sizeof(*keys));
 +    memcpy(types, ra->typecodes + i, n);
++    /* Move each slice of the old directory once. The two ranges contain
++     * disjoint keys, so there is no container cloning or union to do. */
 +    while (n > 0) {
-+        int32_t out = i + n - 1;
-+        if (i && ra->keys[i-1] > keys[n-1]) {
-+            --i;
-+            ra_replace_key_and_container_at_index(ra, out, ra->keys[i], ra->containers[i], ra->typecodes[i]);
-+        } else {
-+            --n;
-+            ra_replace_key_and_container_at_index(ra, out, keys[n], containers[n], types[n]);
-+        }
++        uint16_t key = keys[n-1];
++        int32_t pos = -binarySearch(ra->keys, i, key) - 1;
++        serverAssert(pos >= 0);
++        size_t count = i - pos;
++        memmove(ra->containers + pos + n, ra->containers + pos, count * sizeof(*containers));
++        memmove(ra->keys + pos + n, ra->keys + pos, count * sizeof(*keys));
++        memmove(ra->typecodes + pos + n, ra->typecodes + pos, count);
++        i = pos;
++        --n;
++        ra_replace_key_and_container_at_index(ra, i + n, key, containers[n], types[n]);
 +    }
 +    bitmap->pending = 0;
 +}
@@ -157,7 +161,7 @@ index 5560e2a6e..4c687124b 100644
  static bitroar *bitroarNew(uint64_t len, roaring_bitmap_t *r32, roaring64_bitmap_t *r64) {
      serverAssert((r32 != NULL) != (r64 != NULL));
      serverAssert(!r32 || len <= BITROAR32_MAX_BYTES);
-@@ -95,7 +141,8 @@
+@@ -95,7 +145,8 @@
      bitmap->byte_len = len;
      bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
      bitmap->r32 = r32;
@@ -167,7 +171,7 @@ index 5560e2a6e..4c687124b 100644
      return bitmap;
  }
  
-@@ -460,7 +507,7 @@
+@@ -460,7 +511,7 @@
  }
  
  uint64_t bitroarLen(const robj *o) {
@@ -176,7 +180,7 @@ index 5560e2a6e..4c687124b 100644
  }
  
  /* --- ART walk helpers ---
-@@ -614,7 +661,7 @@
+@@ -614,7 +665,7 @@
      bitroarIterator it;
      bitroarIterSeek(&it, bitmap, start >> 16);
      while (it.slot && it.high <= last) {
@@ -185,7 +189,7 @@ index 5560e2a6e..4c687124b 100644
          bitroarIterNext(&it);
      }
      return size;
-@@ -689,7 +736,7 @@
+@@ -689,7 +740,7 @@
  
  void bitroarDismiss(robj *o, size_t size_hint) {
      bitroar *bitmap = bitroarGet(o);
@@ -194,7 +198,7 @@ index 5560e2a6e..4c687124b 100644
      size_t count = bitroarContainerCount(o);
  
      /* Iterate the containers only when the average container payload is
-@@ -1213,25 +1260,76 @@
+@@ -1213,25 +1264,76 @@
  }
  
  int bitroarGetBit(const robj *o, uint64_t bitoffset) {
@@ -280,7 +284,7 @@ index 5560e2a6e..4c687124b 100644
      if (track_alloc_size)
          old_size = bitroarRangeAllocSize(bitmap, bitoffset, bitoffset + 1);
      if (bitmap->r32) {
-@@ -1243,8 +1341,7 @@
+@@ -1243,8 +1345,7 @@
      }
      if (track_alloc_size)
          bitroarRefreshRangeAllocSize(bitmap, bitoffset, bitoffset + 1, old_size);
@@ -290,7 +294,7 @@ index 5560e2a6e..4c687124b 100644
  }
  
  static const container_t *bitroarFindContainer(const bitroar *bitmap,
-@@ -1769,7 +1866,7 @@
+@@ -1769,7 +1870,7 @@
  static const bitroar *bitroarGetOpSource(bitroarOpSources *sources, size_t i) {
      robj *o = sources->objects[i];
      if (!o) return NULL;
@@ -299,7 +303,7 @@ index 5560e2a6e..4c687124b 100644
          return bitroarGet(o);
  
      if (sources->cached_obj != o) {
-@@ -2057,7 +2154,7 @@
+@@ -2057,7 +2158,7 @@
      /* The general portable reader also accepts noncanonical payloads with
       * extra empty buckets. Those can have a wide index even for short keys. */
      for (size_t i = 0; !sources.wide && i < numkeys; i++) {

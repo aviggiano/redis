@@ -33,4 +33,5 @@ jobs:
       - name: Include deferred work and interleaved reads
         run: |
           python3 -m pip install redis==7.4.1
+          set -o pipefail
           python3 -u utils/roaring-inserts/bench.py | tee -a "$GITHUB_STEP_SUMMARY"
