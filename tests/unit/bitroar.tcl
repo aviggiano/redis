@@ -656,7 +656,7 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal 4294967296 [r bitpos $k:zero 0 4294967294 -1 bit]
         assert_equal {6} [r bitfield $k:zero set u3 4294967294 5]
         assert_equal {5} [r bitfield_ro $k:zero get u3 4294967294]
-        r del $k $k:copy $k:restored $k:zero
+        assert_equal 4 [r del $k $k:copy $k:restored $k:zero]
     } {} {config:restore}
 
     test {Roaring BITOP combines both widths without changing the source keys} {
@@ -689,7 +689,7 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal 536870913 [r bitop or $a $b $a]
         assert_equal {1 2 3 4294967295 4294967296} [r bitrangeintarray $a 0 -1]
         assert_equal {1 3 4294967296} [r bitrangeintarray $b 0 -1]
-        r del $a $b $d
+        assert_equal 3 [r del $a $b $d]
     } {} {config:restore}
 
     test {Roaring BITFIELD offsets above UINT32_MAX follow proto-max-bulk-len} {
@@ -2560,6 +2560,24 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
     }
 
     if {[string match {*jemalloc*} [s mem_allocator]]} {
+        test {Roaring sparse directory stays compact through the last 32-bit offset} {
+            set key bitmap:roaring:memory:directory
+            r del $key
+            r config set bitmap-default-roaring yes
+            r config set proto-max-bulk-len 536870913
+            for {set i 0} {$i < 129} {incr i} {
+                r setbit $key [expr {$i << 16}] 1
+            }
+            # Extend with zeros so the two memory samples contain exactly
+            # the same 129 singleton arrays. Only the directory changes.
+            r setbit $key 4294967295 0
+            set compact [r memory usage $key]
+            r setbit $key 4294967296 0
+            assert_morethan [r memory usage $key] $compact
+            assert_equal 129 [r bitcount $key]
+            assert_equal 1 [r del $key]
+        } {} {config:restore}
+
         test {Roaring BITSET container words stay in jemalloc's 8 KiB size class} {
             # Alternating bits make every chunk a BITSET container with 8 KiB of
             # aligned words. Over-allocating them for the alignment would move
