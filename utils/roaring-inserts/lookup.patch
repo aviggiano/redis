@@ -125,3 +125,42 @@ index 1ca48af21..bcaf19370 100644
  }
  
  static const container_t *bitroarFindContainer(const bitroar *bitmap,
+diff --git a/tests/unit/bitroar.tcl b/tests/unit/bitroar.tcl
+index 5560e2a6e..4c687124b 100644
+--- a/tests/unit/bitroar.tcl
++++ b/tests/unit/bitroar.tcl
+@@ -775,6 +775,34 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
+         r del bitmap:roaring:raised-limit
+     }
+ 
++    test {Roaring SETBIT reports the previous bit across container changes} {
++        set k bitmap:previous
++        # The first chunk is a full 4096-element array. The second is a run.
++        set raw [string repeat [binary format H* aa] 1024]
++        append raw [string repeat [binary format H* 00] 7168]
++        append raw [binary format H* ffff]
++        create_roaring_bitmap_from_raw r $k $raw
++
++        r watch $k
++        assert_equal 1 [r setbit $k 8190 1]
++        assert_equal 1 [r setbit $k 65536 1]
++        assert_equal 0 [r setbit $k 8191 0]
++        r multi
++        r ping
++        assert_equal {PONG} [r exec]
++
++        # A new bit converts the array to a bitset. Extend the run too.
++        assert_equal 0 [r setbit $k 8191 1]
++        assert_equal 1 [r setbit $k 8191 1]
++        assert_equal 0 [r setbit $k 65552 1]
++        assert_equal 1 [r setbit $k 65552 1]
++        assert_equal 4114 [r bitcount $k]
++        assert_equal 1 [r setbit $k 8191 0]
++        assert_equal 0 [r setbit $k 8191 0]
++        assert_equal 4113 [r bitcount $k]
++        r del $k
++    }
++
+     # Conversion is observable through WATCH and ordered type_changed
+     # keyspace notifications; these tests pin both behaviors.
+     test {WATCH aborts the transaction when bitmap-default-roaring converts the key} {

@@ -1,4 +1,4 @@
-name: Roaring directory benchmark
+name: ARM64 Roaring SETBIT test and comparison
 on:
   push:
     branches: [bench/roaring32-promotion]
@@ -6,8 +6,8 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 18
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,42 +32,21 @@ jobs:
           git -C pr apply ../harness/utils/roaring-inserts/lookup.patch
           make -C pr -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
           cp pr/src/redis-server binaries/candidate
-      - uses: actions/upload-artifact@v7
-        with:
-          name: redis-binaries
-          path: binaries
-          retention-days: 2
-  measure:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        dataset: [synthetic, census-income, census-income_srt, census1881, census1881_srt, uscensus2000, weather_sept_85, weather_sept_85_srt, wikileaks-noquotes, wikileaks-noquotes_srt]
-    steps:
       - uses: actions/checkout@v6
-        with:
-          sparse-checkout: utils/roaring-inserts
-      - uses: actions/checkout@v6
-        if: matrix.dataset != 'synthetic'
         with:
           repository: RoaringBitmap/CRoaring
           ref: 1ef0d7f47da0191692b35eb3fa9fdb08e0d621a6
-          sparse-checkout: benchmarks/realdata/${{ matrix.dataset }}
+          sparse-checkout: benchmarks/realdata
           path: croaring
-      - uses: actions/download-artifact@v6
-        with:
-          name: redis-binaries
-          path: binaries
-      - name: Measure and verify all keys
-        env:
-          DATASET: ${{ matrix.dataset }}
+      - name: Run focused suite
         run: |
-          chmod +x binaries/*
+          sudo apt-get install -y tcl8.6 tclx
           python3 -m pip install redis==7.4.1
-          lscpu | head -18
-          if [[ "$DATASET" != synthetic ]]; then DATASET="croaring/benchmarks/realdata/$DATASET"; fi
+          make -C pr -j"$(nproc)" REDIS_CFLAGS='-Werror'
+          cd pr
+          ./runtest --verbose --clients 1 --single unit/bitroar --dump-logs
+      - name: Measure synthetic shapes and census on ARM64
+        run: |
           set -o pipefail
-          python3 -u utils/roaring-inserts/bench.py binaries "$DATASET" | tee results.txt
+          python3 -u harness/utils/roaring-inserts/bench.py binaries synthetic croaring/benchmarks/realdata/{uscensus2000,census1881} | tee results.txt
           grep -E '^MEDIAN|^INPUT' results.txt >> "$GITHUB_STEP_SUMMARY"
