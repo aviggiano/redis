@@ -659,6 +659,24 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal 4 [r del $k $k:copy $k:restored $k:zero]
     } {} {config:restore}
 
+    test {Roaring BITOP merges interleaved directories and removes empty XOR chunks} {
+        set a bitmap:merge:a
+        set b bitmap:merge:b
+        set c bitmap:merge:c
+        set d bitmap:merge:d
+        seed_roaring_bitmap $a {5 65540 65541 262149}
+        seed_roaring_bitmap $b {65541 393217}
+        seed_roaring_bitmap $c {0 65541 131077 262149 524291}
+        r bitop or $d $a $b $c
+        assert_equal {0 5 65540 65541 131077 262149 393217 524291} [r bitrangeintarray $d 0 -1]
+        r bitop xor $d $a $b $c
+        assert_equal {0 5 65540 65541 131077 393217 524291} [r bitrangeintarray $d 0 -1]
+        r bitop xor $d $a $b $c $d
+        assert_equal 0 [r bitcount $d]
+        assert_equal {0 65541 131077 262149 524291} [r bitrangeintarray $c 0 -1]
+        r del $a $b $c $d
+    }
+
     test {Roaring BITOP combines both widths without changing the source keys} {
         r config set bitmap-default-roaring yes
         r config set proto-max-bulk-len 536870913

@@ -1868,12 +1868,45 @@ static bitroar *bitroarNotOpSource(const bitroar *source, uint64_t bit_len) {
     return result;
 }
 
-/* CRoaring's in-place 32-bit OR and XOR shift the remaining directory for
- * each insertion or deletion. Merge into a new directory in linear time
- * even when the keys interleave or the two operands cancel completely. */
-static roaring_bitmap_t *bitroarMerge32(bitroarOp op, const roaring_bitmap_t *a,
-                                        const roaring_bitmap_t *b) {
-    return op == BITOP_OR ? roaring_bitmap_or(a, b) : roaring_bitmap_xor(a, b);
+/* Merge into a new directory without retaining a third set of payloads
+ * alongside the accumulator and a converted string. CRoaring's in-place
+ * OR and XOR shift the remaining directory on each insertion/deletion,
+ * which is quadratic for interleaved keys or identical XOR operands.
+ * Move unmatched accumulator containers and free replaced ones as we go.
+ * Redis never enables CRoaring copy-on-write. */
+static void bitroarMerge32(roaring_bitmap_t *dst, const roaring_bitmap_t *src, bitroarOp op) {
+    roaring_array_t *a = &dst->high_low_container;
+    const roaring_array_t *b = &src->high_low_container;
+    if (!b->size) return;
+
+    roaring_array_t merged;
+    serverAssert(ra_init_with_capacity(&merged, a->size + b->size));
+    int32_t i = 0, j = 0;
+    while (i < a->size || j < b->size) {
+        if (j == b->size || (i < a->size && a->keys[i] < b->keys[j])) {
+            ra_append(&merged, a->keys[i], a->containers[i], a->typecodes[i]);
+            i++;
+        } else if (i == a->size || b->keys[j] < a->keys[i]) {
+            ra_append_copy(&merged, b, (uint16_t)j, false);
+            j++;
+        } else {
+            uint8_t type;
+            container_t *c = op == BITOP_OR ?
+                container_or(a->containers[i], a->typecodes[i],
+                             b->containers[j], b->typecodes[j], &type) :
+                container_xor(a->containers[i], a->typecodes[i],
+                              b->containers[j], b->typecodes[j], &type);
+            container_free(a->containers[i], a->typecodes[i]);
+            if (container_nonzero_cardinality(c, type))
+                ra_append(&merged, a->keys[i], c, type);
+            else
+                container_free(c, type);
+            i++;
+            j++;
+        }
+    }
+    ra_clear_without_containers(a);
+    *a = merged;
 }
 
 static void bitroarCombine(bitroar *dst, const bitroar *src, bitroarOp op) {
@@ -1894,9 +1927,7 @@ static void bitroarCombine(bitroar *dst, const bitroar *src, bitroarOp op) {
     case BITOP_OR:
     case BITOP_XOR:
         if (dst->r32) {
-            roaring_bitmap_t *merged = bitroarMerge32(op, dst->r32, src->r32);
-            roaring_bitmap_free(dst->r32);
-            dst->r32 = merged;
+            bitroarMerge32(dst->r32, src->r32, op);
         } else if (op == BITOP_OR) {
             roaring64_bitmap_or_inplace(dst->r64, src->r64);
         } else {
@@ -1922,8 +1953,10 @@ static bitroar *bitroarFold(bitroarOpSources *sources, size_t start, bitroarOp o
         objects[start] && objects[start]->type == OBJ_BITMAP &&
         objects[start + 1] && objects[start + 1]->type == OBJ_BITMAP)
     {
-        roaring_bitmap_t *merged = bitroarMerge32(op, bitroarGet(objects[start])->r32,
-                                                 bitroarGet(objects[start + 1])->r32);
+        const roaring_bitmap_t *a = bitroarGet(objects[start])->r32;
+        const roaring_bitmap_t *b = bitroarGet(objects[start + 1])->r32;
+        roaring_bitmap_t *merged = op == BITOP_OR ? roaring_bitmap_or(a, b) :
+                                                    roaring_bitmap_xor(a, b);
         result = bitroarNew(sources->maxlen, merged, NULL);
         start += 2;
     } else {
