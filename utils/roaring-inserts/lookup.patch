@@ -1,0 +1,127 @@
+diff --git a/src/bitops.c b/src/bitops.c
+index 6ffc6d132..c21ed9f69 100644
+--- a/src/bitops.c
++++ b/src/bitops.c
+@@ -1112,21 +1112,12 @@ static void setbitCommandBitmap(client *c, robj *roaring,
+                                 int transitioned)
+ {
+     uint64_t oldlen = bitroarLen(roaring);
+-    uint64_t byte = bitoffset >> 3;
+-    int changed = 0;
+-    int bitval;
+-    size_t oldAllocSize = 0;
+-
+-    bitval = bitroarGetBit(roaring, bitoffset);
+-    if (byte >= oldlen || (!!bitval != on)) {
+-        if (server.memory_tracking_enabled)
+-            oldAllocSize = kvobjAllocSize(roaring);
+-        /* bitroarResolveTarget() already checked the internal bound. */
+-        serverAssert(bitroarSetBit(roaring, bitoffset, on) == C_OK);
+-        changed = 1;
+-    }
++    size_t oldAllocSize = server.memory_tracking_enabled ? kvobjAllocSize(roaring) : 0;
+ 
+-    if (changed) {
++    /* bitroarResolveTarget() already checked the internal bound. */
++    int bitval = bitroarSetBit(roaring, bitoffset, on);
++    serverAssert(bitval != C_ERR);
++    if (bitval != on || oldlen != bitroarLen(roaring)) {
+         /* Native SETBIT can run keyspace callbacks too. Queue it before the
+          * notification unless a transition path already placed it after
+          * BITCONVERT and its callbacks. This also preserves order in an
+@@ -2913,16 +2904,11 @@ static int bitfieldExecuteRoaringOps(client *c, robj *o, struct bitfieldOp *ops,
+     return changes;
+ }
+ 
+-/* A BITFIELD write on a string always grows the value up to the highest bit it
+- * touches, even when no bit is actually set. Reproduce that on a Roaring bitmap
+- * by rewriting the highest written bit with its current value, which extends
+- * the tracked length without changing any content. Returns 1 if the length
+- * really grew, so the caller knows the key was modified. */
++/* Like strings, grow to the highest written bit even on OVERFLOW FAIL. */
+ static int bitfieldRoaringExtendLen(robj *o, uint64_t highest_write_offset) {
+-    uint64_t oldlen = bitroarLen(o);
+-    int bit = bitroarGetBit(o, highest_write_offset);
+-    serverAssert(bitroarSetBit(o, highest_write_offset, bit) == C_OK);
+-    return oldlen != bitroarLen(o);
++    if ((highest_write_offset >> 3) < bitroarLen(o)) return 0;
++    serverAssert(bitroarSetBit(o, highest_write_offset, 0) == 0);
++    return 1;
+ }
+ 
+ /* BITFIELD write against an already installed Roaring bitmap: execute the ops
+diff --git a/src/bitroar.c b/src/bitroar.c
+index 1ca48af21..bcaf19370 100644
+--- a/src/bitroar.c
++++ b/src/bitroar.c
+@@ -1221,17 +1221,54 @@ int bitroarGetBit(const robj *o, uint64_t bitoffset) {
+     return roaring64_bitmap_contains(bitmap->r64, bitoffset);
+ }
+ 
++/* SETBIT needs the old value as well as the update. Search the directory
++ * once. CRoaring's add_checked also counts all runs before and after each
++ * write, so use the container's own change indicator for existing chunks.
++ * Redis never enables CRoaring copy-on-write. */
++static int bitroarAddBit32(roaring_bitmap_t *r, uint32_t offset) {
++    roaring_array_t *ra = &r->high_low_container;
++    uint16_t high = offset >> 16, low = (uint16_t)offset;
++    int32_t i = ra_get_index(ra, high);
++    if (i < 0) {
++        array_container_t *a = array_container_create();
++        array_container_append(a, low);
++        ra_insert_new_key_value_at(ra, -i - 1, high, (container_t *)a, ARRAY_CONTAINER_TYPE);
++        return 0;
++    }
++    container_t *c = ra->containers[i];
++    switch (ra->typecodes[i]) {
++    case ARRAY_CONTAINER_TYPE: {
++        int added = array_container_try_add(CAST_array(c), low, DEFAULT_MAX_SIZE);
++        if (added >= 0) return !added;
++        /* Let CRoaring convert a full array to a bitset. */
++        roaring_bitmap_add(r, offset);
++        return 0;
++    }
++    case BITSET_CONTAINER_TYPE:
++        if (bitset_container_get(CAST_bitset(c), low)) return 1;
++        bitset_container_set(CAST_bitset(c), low);
++        return 0;
++    case RUN_CONTAINER_TYPE:
++        return !run_container_add(CAST_run(c), low);
++    default:
++        serverPanic("Unknown Roaring bitmap container type");
++    }
++}
++
++/* Return the previous bit or C_ERR for an unrepresentable offset. */
+ int bitroarSetBit(robj *o, uint64_t bitoffset, int on) {
+     bitroar *bitmap = bitroarGet(o);
+-    uint64_t byte = bitoffset >> 3;
+-    size_t old_size = 0;
+-
+-    if (!bitroarCanRepresentBit(bitoffset))
+-        return C_ERR;
++    if (!bitroarCanRepresentBit(bitoffset)) return C_ERR;
+ 
+-    bitroarGrow(bitmap, byte + 1);
++    bitroarGrow(bitmap, (bitoffset >> 3) + 1);
+     int track_alloc_size = bitmap->alloc_size != BITROAR_ALLOC_SIZE_UNKNOWN;
++    if (bitmap->r32 && on && !track_alloc_size)
++        return bitroarAddBit32(bitmap->r32, (uint32_t)bitoffset);
++
++    int oldbit = bitroarGetBit(o, bitoffset);
++    if (oldbit == on) return oldbit;
+ 
++    size_t old_size = 0;
+     if (track_alloc_size)
+         old_size = bitroarRangeAllocSize(bitmap, bitoffset, bitoffset + 1);
+     if (bitmap->r32) {
+@@ -1243,8 +1280,7 @@ int bitroarSetBit(robj *o, uint64_t bitoffset, int on) {
+     }
+     if (track_alloc_size)
+         bitroarRefreshRangeAllocSize(bitmap, bitoffset, bitoffset + 1, old_size);
+-
+-    return C_OK;
++    return oldbit;
+ }
+ 
+ static const container_t *bitroarFindContainer(const bitroar *bitmap,

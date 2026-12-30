@@ -1,19 +1,73 @@
-name: Roaring macOS Intel check
+name: Roaring directory benchmark
 on:
   push:
     branches: [bench/roaring32-promotion]
 permissions:
   contents: read
 jobs:
-  macos-intel:
-    runs-on: macos-26-intel
-    timeout-minutes: 12
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v6
         with:
+          path: harness
+          sparse-checkout: utils/roaring-inserts
+      - uses: actions/checkout@v6
+        with:
+          ref: 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+          path: upstream
+      - uses: actions/checkout@v6
+        with:
           ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
-      - name: Check macOS x86_64 build with TLS
+          path: pr
+      - name: Build upstream, PR and candidate with identical flags
         run: |
-          uname -a
-          git rev-parse HEAD
-          make -j3 REDIS_CFLAGS='-Werror' BUILD_TLS=yes
+          mkdir binaries
+          for variant in upstream pr; do
+            git -C "$variant" rev-parse HEAD
+            make -C "$variant" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+            cp "$variant"/src/redis-server binaries/"$variant"
+          done
+          git -C pr apply ../harness/utils/roaring-inserts/lookup.patch
+          make -C pr -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+          cp pr/src/redis-server binaries/candidate
+      - uses: actions/upload-artifact@v7
+        with:
+          name: redis-binaries
+          path: binaries
+          retention-days: 2
+  measure:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [synthetic, census-income, census-income_srt, census1881, census1881_srt, uscensus2000, weather_sept_85, weather_sept_85_srt, wikileaks-noquotes, wikileaks-noquotes_srt]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: utils/roaring-inserts
+      - uses: actions/checkout@v6
+        if: matrix.dataset != 'synthetic'
+        with:
+          repository: RoaringBitmap/CRoaring
+          ref: 1ef0d7f47da0191692b35eb3fa9fdb08e0d621a6
+          sparse-checkout: benchmarks/realdata/${{ matrix.dataset }}
+          path: croaring
+      - uses: actions/download-artifact@v6
+        with:
+          name: redis-binaries
+          path: binaries
+      - name: Measure and verify all keys
+        env:
+          DATASET: ${{ matrix.dataset }}
+        run: |
+          chmod +x binaries/*
+          python3 -m pip install redis==7.4.1
+          lscpu | head -18
+          if [[ "$DATASET" != synthetic ]]; then DATASET="croaring/benchmarks/realdata/$DATASET"; fi
+          set -o pipefail
+          python3 -u utils/roaring-inserts/bench.py binaries "$DATASET" | tee results.txt
+          grep -E '^MEDIAN|^INPUT' results.txt >> "$GITHUB_STEP_SUMMARY"
