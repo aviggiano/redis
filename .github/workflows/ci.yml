@@ -1,21 +1,119 @@
-name: Roaring portability check
+name: Roaring promotion measurements
 on:
   push:
     branches: [bench/roaring32-promotion]
 permissions:
   contents: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26-intel, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
+          path: candidate
+      - uses: actions/checkout@v6
+        with:
+          ref: 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+          path: baseline
+      - uses: actions/checkout@v6
+        with:
           ref: 3058ead6b4a7ba0d57c3b04d62c5da7235c0ddde
-      - run: |
-          git rev-parse HEAD
-          uname -a
-          make -j3 REDIS_CFLAGS='-Werror' BUILD_TLS=yes
+          path: harness
+          sparse-checkout: utils/benchmark-roaring32.py
+          sparse-checkout-cone-mode: false
+      - name: Build both versions
+        run: |
+          python3 -m pip install 'redis==7.4.1'
+          for dir in candidate baseline; do
+            git -C "$dir" rev-parse HEAD
+            make -C "$dir" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+          done
+      - name: Measure both versions on this runner
+        run: |
+          set -o pipefail
+          python3 harness/utils/benchmark-roaring32.py baseline/src/redis-server candidate/src/redis-server | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check DUMP and RESTORE in both directions
+        run: |
+          python3 - <<'PYCODE'
+          import runpy
+          from pathlib import Path
+          bench = runpy.run_path("harness/utils/benchmark-roaring32.py")
+          high = 1 << 32
+          cases = [
+              ('empty', [], 0),
+              ('trailing zeros', [1, 65432], high - 1),
+              ('zero extension', [1, 65432], high),
+              ('high bit', [0, 65535, 65536, high - 1, high], high + 8),
+              ('mixed containers', [0, high - 1] + list(range(65536, 65536+8192)) + list(range(131072, 150000, 2)), high - 2),
+          ]
+          with bench['server'](Path('baseline/src/redis-server')) as a, bench['server'](Path('candidate/src/redis-server')) as b:
+              for db in (a, b):
+                  db.config_set("proto-max-bulk-len", 1 << 30)
+              for direction, src, dst in (("upstream to PR", a, b), ("PR to upstream", b, a)):
+                  for name, bits, zero in cases:
+                      src.delete("in")
+                      bench['set_bits'](src, "in", bits)
+                      src.setbit("in", zero, 0)
+                      dst.restore('out', 0, src.dump('in'), replace=True)
+                      bench['check'](dst, 'out', bits)
+                      assert dst.bitop('OR', 'copy', 'out') == max(bits + [zero]) // 8 + 1
+                      before = dst.setbit('out', high, 1)
+                      assert before == int(high in bits)
+                      bench['check'](dst, 'out', set(bits) | {high})
+                      print(direction, name, "OK")
+          PYCODE
+      - name: Check string complements across increasing sizes
+        run: |
+          python3 - <<'PYCODE'
+          import runpy
+          from pathlib import Path
+          from statistics import median
+          bench = runpy.run_path("harness/utils/benchmark-roaring32.py")
+          ones = bytes([255]) * 8192
+          for pattern, pair, expected in [('all ones', ones * 2, 0), ('alternating', ones + bytes(8192), 4)]:
+              for size in (8, 32, 128):
+                  data = pair * (size * 64)
+                  measurements = {}
+                  for version in ('baseline', 'candidate'):
+                      with bench['server'](Path(version + '/src/redis-server')) as db:
+                          db.set('source', data)
+                          times = []
+                          for _ in range(3):
+                              db.config_resetstat()
+                              assert db.bitop('NOT', 'dest', 'source') == len(data)
+                              times.append(db.info('commandstats')['cmdstat_bitop']['usec'])
+                              assert db.type('dest') == b'bitmap'
+                              assert db.bitcount('dest') == len(data) * expected
+                          measurements[version] = median(times)
+                  print(pattern, size, "MiB, median us", measurements, flush=True)
+          PYCODE
+  linux32:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
+      - name: Check Roaring on 32-bit Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 tclx libc6-dev-i386 gcc-multilib
+          make -j"$(nproc)" 32bit REDIS_CFLAGS='-Werror -DREDIS_TEST'
+          ./runtest --verbose --clients 1 --single unit/bitroar --dump-logs
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 4d5cd58f3ca5c215fc2e3c1553ddb08f2dade874
+      - name: Build with forced defrag and ASan
+        run: |
+          sudo apt-get install -y tcl8.6 tclx
+          make -j"$(nproc)" SANITIZER=address DEBUG_DEFRAG=force REDIS_CFLAGS='-Werror'
+      - name: Verify bitmap commands and forced relocation
+        run: |
+          ./runtest --debug-defrag --verbose --clients 1 --single unit/memefficiency --tags bitmap-roaring --dump-logs
+          ./runtest --debug-defrag --verbose --clients 1 --single unit/bitroar --dump-logs
