@@ -1,102 +1,45 @@
-name: CI
-
-on: [push, pull_request]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.head_ref || github.ref }}
-  cancel-in-progress: true
-
+name: Roaring promotion measurements
+on:
+  push:
+    branches: [bench/roaring32-promotion]
+permissions:
+  contents: read
 jobs:
-
-  test-ubuntu-latest:
+  compare:
     runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v6
-    - name: make
-      # Fail build if there are warnings
-      # build with TLS just for compilation coverage
-      run: make REDIS_CFLAGS='-Werror' BUILD_TLS=yes
-    - name: test
-      run: |
-        sudo apt-get install tcl8.6 tclx
-        ./runtest --verbose --tags -slow --dump-logs
-    - name: validate commands.def up to date
-      run: |
-        touch src/commands/ping.json
-        make commands.def
-        dirty=$(git diff)
-        if [[ ! -z  $dirty ]]; then echo $dirty; exit 1; fi
-
-  test-sanitizer-address:
-    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      - name: make
-        # build with TLS module just for compilation coverage
-        run: make SANITIZER=address REDIS_CFLAGS='-Werror -DDEBUG_ASSERTIONS -DREDIS_TEST' BUILD_TLS=module
-      - name: testprep
-        run: sudo apt-get install tcl8.6 tclx -y
-      - name: test
-        run: ./runtest --verbose --tags -slow --dump-logs
-
-  build-debian-old:
+        with:
+          ref: 244b8f2b223f254b37c26d36cfd792f19022ab7b
+          path: candidate
+      - uses: actions/checkout@v6
+        with:
+          ref: ff28c55fcc15a84016b2e5571713406d09b8fc01
+          path: baseline
+      - name: Build both versions
+        run: |
+          python3 -m pip install 'redis>=5,<8'
+          for dir in candidate baseline; do
+            git -C "$dir" rev-parse HEAD
+            make -C "$dir" -j"$(nproc)" REDIS_CFLAGS='-Werror' redis-server
+          done
+      - name: Measure both versions on this runner
+        run: |
+          set -o pipefail
+          python3 candidate/utils/benchmark-roaring32.py baseline/src/redis-server candidate/src/redis-server | tee -a "$GITHUB_STEP_SUMMARY"
+  focused:
     runs-on: ubuntu-latest
-    container: debian:buster
+    timeout-minutes: 25
     steps:
-    - uses: actions/checkout@v6
-    - name: make
-      run: |
-        sed -i 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' /etc/apt/sources.list
-        sed -i 's|http://security.debian.org|http://archive.debian.org/debian-security|g' /etc/apt/sources.list
-        apt-get update && apt-get install -y build-essential
-        make REDIS_CFLAGS='-Werror'
-
-  build-macos-latest:
-    runs-on: macos-latest
-    steps:
-    - uses: actions/checkout@v6
-    - name: make
-      # Fail build if there are warnings
-      # build with TLS just for compilation coverage
-      run: make REDIS_CFLAGS='-Werror' BUILD_TLS=yes
-
-  build-32bit:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v6
-    - name: make
-      run: |
-        sudo apt-get update && sudo apt-get install libc6-dev-i386 gcc-multilib
-        make REDIS_CFLAGS='-Werror' 32bit
-
-  build-libc-malloc:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v6
-    - name: make
-      run: make REDIS_CFLAGS='-Werror' MALLOC=libc
-
-  build-centos-jemalloc:
-    runs-on: ubuntu-latest
-    container: quay.io/centos/centos:stream9
-    steps:
-    - uses: actions/checkout@v6
-    - name: make
-      run: |
-        dnf -y install which gcc make
-        make REDIS_CFLAGS='-Werror'
-
-  build-old-chain-jemalloc:
-    runs-on: ubuntu-latest
-    container: ubuntu:20.04
-    steps:
-    - uses: actions/checkout@v6
-    - name: make
-      run: |
-        apt-get update
-        apt-get install -y ubuntu-keyring
-        echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu/ xenial main universe" > /etc/apt/sources.list.d/xenial.list
-        apt-get update
-        apt-get install -y make gcc-4.8
-        update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-4.8 100
-        make CC=gcc REDIS_CFLAGS='-Werror'
+      - uses: actions/checkout@v6
+        with:
+          ref: 244b8f2b223f254b37c26d36cfd792f19022ab7b
+      - name: Build with forced defrag and ASan
+        run: |
+          sudo apt-get install -y tcl8.6 tclx
+          make -j"$(nproc)" SANITIZER=address DEBUG_DEFRAG=force REDIS_CFLAGS='-Werror'
+      - name: Verify bitmap commands and forced relocation
+        run: |
+          ./runtest --debug-defrag --verbose --clients 1 --single unit/memefficiency --tags bitmap-roaring --dump-logs
+          ./runtest --debug-defrag --verbose --clients 1 --single unit/bitroar --dump-logs
