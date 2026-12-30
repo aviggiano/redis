@@ -12,6 +12,7 @@ import argparse
 from contextlib import contextmanager
 from pathlib import Path
 import random
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -99,15 +100,23 @@ def mean_us(stats, name, calls):
 def measure(db, bits, copies):
     keys = [f"key:{i:04d}" for i in range(copies)]
     values = set(bits)
-    other = [bit ^ 1 for bit in bits]
+    # Interleave directories in the scattered case. Elsewhere change a
+    # low bit to keep the union within the original container set.
+    mask = (1 << 16) if len({bit >> 16 for bit in bits}) == 14650 else 1
+    other = [bit ^ mask for bit in bits]
     set_bits(db, "other", other)  # Warm up the client and prepare the OR operand.
     db.config_resetstat()
+    # Reconnect at both endpoints so pipelining buffers from the writes
+    # don't skew the live memory delta on small datasets.
+    db.connection_pool.disconnect()
     before = db.info("memory")["used_memory"]
     for key in keys:
         set_bits(db, key, bits)
+    db.connection_pool.disconnect()
     live = (db.info("memory")["used_memory"] - before) / copies
     usage = db.memory_usage(keys[0])
     check(db, keys[0], values)
+    compact_dump = db.dump(keys[0])
 
     with db.pipeline(transaction=False) as pipe:
         for block in range(128):
@@ -119,7 +128,7 @@ def measure(db, bits, copies):
                 raise ValueError("Incorrect GETBIT result")
         for _ in range(128):
             pipe.bitop("OR", "out", keys[0], "other")
-        if pipe.execute() != [max(bits) // 8 + 1] * 128:
+        if pipe.execute() != [max(max(bits), max(other)) // 8 + 1] * 128:
             raise ValueError("Incorrect BITOP result length")
     check(db, "out", values.union(other))
     stats = db.info("commandstats")
@@ -132,15 +141,20 @@ def measure(db, bits, copies):
             raise ValueError("High bit was already set")
     high = mean_us(db.info("commandstats"), "setbit", copies)
     check(db, keys[0], values | {HIGH_BIT})
-    return (live, usage, mean_us(stats, "setbit", copies * len(bits)),
-            mean_us(stats, "getbit", 128 * 256), mean_us(stats, "bitop", 128), high)
+    metrics = (live, usage, mean_us(stats, "setbit", copies * len(bits)),
+               mean_us(stats, "getbit", 128 * 256), mean_us(stats, "bitop", 128), high)
+    return metrics, (compact_dump, db.dump(keys[0]))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--runs", type=int, default=3, help="Paired repetitions per case")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
     print("### Synthetic Roaring bitmaps (baseline → candidate)\n")
     print("Fixed seed 164. The middle three cases model the shapes in "
           "[redis-roaring#164](https://github.com/aviggiano/redis-roaring/issues/164) "
@@ -150,18 +164,28 @@ def main():
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, count, containers, copies in CASES:
         bits = offsets(count, containers)
-        rows = []
-        for binary in (args.baseline, args.candidate):
-            with server(binary) as db:
-                rows.append(measure(db, bits, copies))
+        binaries = [args.baseline, args.candidate]
+        samples = [[], []]
+        for run in range(args.runs):
+            dumps = []
+            for index in (run % 2, 1 - run % 2):
+                with server(binaries[index]) as db:
+                    metrics, payloads = measure(db, bits, copies)
+                    samples[index].append(metrics)
+                    dumps.append(payloads)
+            if dumps[0] != dumps[1]:
+                raise ValueError(f"{name} DUMP mismatch before or after promotion")
+        rows = [[median(column) for column in zip(*sample)] for sample in samples]
         cells = [f"{a:,.0f} → {b:,.0f}" if i < 2 else f"{a:,.3f} → {b:,.3f}"
                  for i, (a, b) in enumerate(zip(*rows))]
         print(f"| {name} | {count:,} / {containers:,} | {copies} | " + " | ".join(cells) + " |", flush=True)
-    print("\nΔ used_memory includes keyspace overhead. MEMORY USAGE samples the first key. "
-          "Times are server means from INFO commandstats for inserts, 32,768 reads "
-          "alternating blocks of original and low-bit-flipped offsets, 128 unions with "
-          "the low-bit-flipped bitmap, and one high write per key after raising "
-          "proto-max-bulk-len to 1 GiB. Each row uses fresh servers for both builds.")
+    print(f"\nMedians of {args.runs} paired runs with fresh servers and alternating order. "
+          "Δ used_memory includes keyspace overhead. MEMORY USAGE samples the first key. "
+          "Times are server means from INFO commandstats for inserts, 32,768 reads, "
+          "128 unions, and one high write per key after raising proto-max-bulk-len to 1 GiB. "
+          "Reads alternate blocks from both operands. The second toggles offset bit 16 "
+          "for scattered keys and bit 0 otherwise. DUMP bytes must match across builds "
+          "before and after the high write.")
 
 
 if __name__ == "__main__":
